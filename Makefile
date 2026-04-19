@@ -1,8 +1,10 @@
 .PHONY: dev dev-backend dev-web build build-backend build-web start \
+       service-prepare service-run service-status service-logs service-install-daemon \
+       service-uninstall-daemon service-restart-daemon \
        typecheck typecheck-backend typecheck-web typecheck-agent-runner \
        format format-check install install-host-tools clean reset-init update-sdk ensure-latest-sdk sync-types \
        backup restore help _ensure-docker-image logs status stop \
-       _check-sync _build-web-if-stale _build-ar-if-stale _build-backend-if-stale
+       _check-sync _build-web-if-stale _build-ar-if-stale _build-backend-if-stale _require_service_artifacts
 
 # ─── Runtime Detection ──────────────────────────────────────
 # 优先使用 bun（跳过编译、启动更快），fallback 到 npm + tsx + node
@@ -17,6 +19,11 @@ else
   RUN     := npx
   RUNNER  := npx tsx src/index.ts
 endif
+
+SERVICE_LOG_DIR := $(CURDIR)/data/logs
+SERVICE_STDOUT_LOG := $(SERVICE_LOG_DIR)/happyclaw-daemon.out.log
+SERVICE_STDERR_LOG := $(SERVICE_LOG_DIR)/happyclaw-daemon.err.log
+DAEMON_LABEL := com.happyclaw.daemon
 
 # ─── Development ─────────────────────────────────────────────
 
@@ -69,6 +76,24 @@ else
 	node dist/index.js
 endif
 
+service-prepare: sync-types ## 准备守护运行所需构建产物（人工执行）
+	@if [ ! -d node_modules ] || [ package.json -nt node_modules ] || [ web/package.json -nt web/node_modules ] || [ container/agent-runner/package.json -nt container/agent-runner/node_modules ]; then echo "📦 依赖有更新，安装依赖..."; $(MAKE) install; fi
+	@$(MAKE) _check-sync
+	@$(MAKE) build
+	@$(MAKE) _ensure-docker-image
+	@mkdir -p "$(SERVICE_LOG_DIR)"
+	@echo "✅ 守护运行构建产物已准备完成"
+
+service-run: ## 运行已准备好的守护服务入口（不安装、不编译、不在线更新）
+	@$(MAKE) _require_service_artifacts
+	@mkdir -p "$(SERVICE_LOG_DIR)"
+	@if lsof -ti:$${WEB_PORT:-3000} -sTCP:LISTEN >/dev/null 2>&1; then \
+	  echo "❌ 端口 $${WEB_PORT:-3000} 已被占用，请先停掉旧进程"; \
+	  lsof -ti:$${WEB_PORT:-3000} -sTCP:LISTEN | xargs ps -fp 2>/dev/null | tail -1; \
+	  exit 1; \
+	fi
+	node dist/index.js
+
 # ─── Internal build checks ────────────────────────────────────
 
 _check-sync: ## (内部) 检测 shared/ 类型变更并同步
@@ -111,8 +136,23 @@ _build-backend-if-stale: ## (内部) 后端变更时重新编译（Node 模式�
 	fi; \
 	if [ "$$NEED_BACKEND" = "1" ]; then echo "🔨 检测到后端源码变更，重新编译后端..."; $(PKG) run build; else echo "✅ 后端无变更，跳过编译"; fi
 
+_require_service_artifacts: ## (内部) 校验守护运行所需构建产物是否存在
+	@MISSING=0; \
+	for f in dist/index.js web/dist/index.html container/agent-runner/dist/index.js; do \
+	  if [ ! -f "$$f" ]; then echo "❌ 缺少构建产物: $$f"; MISSING=1; fi; \
+	done; \
+	if [ "$$MISSING" = "1" ]; then \
+	  echo "请先执行: make service-prepare"; \
+	  exit 1; \
+	fi
+
 logs: ## 实时查看日志（需配合手动后台运行：make start > /tmp/happyclaw.log 2>&1 &）
 	@tail -f /tmp/happyclaw.log
+
+service-logs: ## 查看 LaunchDaemon 日志
+	@mkdir -p "$(SERVICE_LOG_DIR)"
+	@touch "$(SERVICE_STDOUT_LOG)" "$(SERVICE_STDERR_LOG)"
+	@tail -f "$(SERVICE_STDOUT_LOG)" "$(SERVICE_STDERR_LOG)"
 
 stop: ## 停止占用 3000 端口的服务（前台运行时请直接 Ctrl+C）
 	@-lsof -ti:3000 -sTCP:LISTEN 2>/dev/null | xargs kill 2>/dev/null && echo "✅ 已停止 HappyClaw (端口 3000)" || echo "⚠️  端口 3000 未被占用，无需停止"
@@ -137,6 +177,43 @@ status: ## 查看服务运行状态
 	@echo ""
 	@echo "=== Docker 容器 ==="
 	@docker ps --filter "name=happyclaw" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null || echo "   Docker 未运行或无 HappyClaw 容器"
+
+service-status: ## 查看 LaunchDaemon 与 readiness 状态
+	@echo "=== LaunchDaemon ==="
+	@launchctl print system/$(DAEMON_LABEL) 2>/dev/null | sed -n '1,20p' || echo "⚠️  未安装或当前用户无权限查看 system/$(DAEMON_LABEL)"
+	@echo ""
+	@echo "=== Web Health ==="
+	@if lsof -ti:$${WEB_PORT:-3000} -sTCP:LISTEN >/dev/null 2>&1; then \
+	  echo "✅ 后端进程: 运行中 (端口 $${WEB_PORT:-3000})"; \
+	  curl -fsS http://127.0.0.1:$${WEB_PORT:-3000}/api/health 2>/dev/null | python3 -c "import sys, json; d=json.load(sys.stdin); print(json.dumps(d, ensure_ascii=False, indent=2))" 2>/dev/null || echo "⚠️  /api/health 无法解析"; \
+	  echo ""; \
+	  curl -fsS http://127.0.0.1:$${WEB_PORT:-3000}/api/ready 2>/dev/null | python3 -c "import sys, json; d=json.load(sys.stdin); print(json.dumps(d, ensure_ascii=False, indent=2))" 2>/dev/null || echo "⚠️  /api/ready 无法解析"; \
+	else \
+	  echo "❌ 后端进程: 未运行"; \
+	fi
+	@echo ""
+	@echo "=== 日志文件 ==="
+	@if [ -f "$(SERVICE_STDOUT_LOG)" ]; then \
+	  echo "stdout: $(SERVICE_STDOUT_LOG)"; \
+	  tail -3 "$(SERVICE_STDOUT_LOG)" | sed 's/^/  /'; \
+	else \
+	  echo "⚠️  stdout 日志不存在"; \
+	fi
+	@if [ -f "$(SERVICE_STDERR_LOG)" ]; then \
+	  echo "stderr: $(SERVICE_STDERR_LOG)"; \
+	  tail -3 "$(SERVICE_STDERR_LOG)" | sed 's/^/  /'; \
+	else \
+	  echo "⚠️  stderr 日志不存在"; \
+	fi
+
+service-install-daemon: ## 安装 LaunchDaemon（需 root 权限）
+	@./scripts/service/install-daemon.sh
+
+service-uninstall-daemon: ## 卸载 LaunchDaemon（需 root 权限）
+	@./scripts/service/uninstall-daemon.sh
+
+service-restart-daemon: ## 重启 LaunchDaemon（需 root 权限）
+	@launchctl kickstart -k system/$(DAEMON_LABEL)
 
 # ─── Quality ─────────────────────────────────────────────────
 

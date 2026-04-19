@@ -174,6 +174,12 @@ import {
 } from './utils.js';
 import { normalizeImageAttachments } from './message-attachments.js';
 import {
+  imBootstrapManager,
+  type ImBootstrapChannel,
+  type ImBootstrapSource,
+  type ImBootstrapTarget,
+} from './im-bootstrap.js';
+import {
   startWebServer,
   broadcastToWebClients,
   broadcastNewMessage,
@@ -7414,6 +7420,396 @@ async function main(): Promise<void> {
   // --- Channel reload helpers (hot-reload on config save) ---
 
   let feishuSyncInterval: ReturnType<typeof setInterval> | null = null;
+  const startupImIgnoreMessagesBefore = Date.now();
+
+  const refreshFeishuSyncState = (): void => {
+    const anyFeishuConnected = imManager.isAnyFeishuConnected();
+    if (anyFeishuConnected) {
+      if (!feishuSyncInterval) {
+        syncGroupMetadata().catch((err) =>
+          logger.error({ err }, 'Initial group sync failed'),
+        );
+        feishuSyncInterval = setInterval(() => {
+          syncGroupMetadata().catch((err) =>
+            logger.error({ err }, 'Periodic group sync failed'),
+          );
+        }, GROUP_SYNC_INTERVAL_MS);
+      }
+      return;
+    }
+
+    if (feishuSyncInterval) {
+      clearInterval(feishuSyncInterval);
+      feishuSyncInterval = null;
+    }
+  };
+
+  const listAllActiveUsers = (): ReturnType<typeof listUsers>['users'] => {
+    const users: ReturnType<typeof listUsers>['users'] = [];
+    let page = 1;
+    while (true) {
+      const result = listUsers({ status: 'active', page, pageSize: 200 });
+      users.push(...result.users);
+      if (users.length >= result.total) break;
+      page++;
+    }
+    return users;
+  };
+
+  type EffectiveImConfigs = {
+    feishu: FeishuConnectConfig | null;
+    telegram: TelegramConnectConfig | null;
+    qq: QQConnectConfig | null;
+    wechat: WeChatConnectConfig | null;
+    dingtalk: DingTalkConnectConfig | null;
+    discord: DiscordConnectConfig | null;
+  };
+
+  type EffectiveImSources = Partial<Record<ImBootstrapChannel, ImBootstrapSource>>;
+
+  const resolveEffectiveUserImConfigs = (
+    user: Pick<ReturnType<typeof listUsers>['users'][number], 'id' | 'role'>,
+  ): { configs: EffectiveImConfigs; sources: EffectiveImSources } => {
+    const globalFeishuConfig = getFeishuProviderConfigWithSource();
+    const globalTelegramConfig = getTelegramProviderConfigWithSource();
+    const userFeishu = getUserFeishuConfig(user.id);
+    const userTelegram = getUserTelegramConfig(user.id);
+    const userQQ = getUserQQConfig(user.id);
+    const userWeChat = getUserWeChatConfig(user.id);
+    const userDingTalk = getUserDingTalkConfig(user.id);
+    const userDiscord = getUserDiscordConfig(user.id);
+
+    let effectiveFeishu: FeishuConnectConfig | null = null;
+    let feishuSource: ImBootstrapSource | null = null;
+    if (userFeishu && userFeishu.appId && userFeishu.appSecret) {
+      effectiveFeishu = {
+        appId: userFeishu.appId,
+        appSecret: userFeishu.appSecret,
+        enabled: userFeishu.enabled,
+      };
+      feishuSource = 'user_config';
+    } else if (user.role === 'admin' && globalFeishuConfig.source !== 'none') {
+      const gc = globalFeishuConfig.config;
+      effectiveFeishu = {
+        appId: gc.appId,
+        appSecret: gc.appSecret,
+        enabled: gc.enabled,
+      };
+      feishuSource = 'global_admin_fallback';
+    }
+
+    let effectiveTelegram: TelegramConnectConfig | null = null;
+    let telegramSource: ImBootstrapSource | null = null;
+    if (userTelegram && userTelegram.botToken) {
+      effectiveTelegram = {
+        botToken: userTelegram.botToken,
+        proxyUrl: userTelegram.proxyUrl || globalTelegramConfig.config.proxyUrl,
+        enabled: userTelegram.enabled,
+      };
+      telegramSource = 'user_config';
+    } else if (
+      user.role === 'admin' &&
+      globalTelegramConfig.source !== 'none'
+    ) {
+      const gc = globalTelegramConfig.config;
+      effectiveTelegram = {
+        botToken: gc.botToken,
+        proxyUrl: gc.proxyUrl,
+        enabled: gc.enabled,
+      };
+      telegramSource = 'global_admin_fallback';
+    }
+
+    let effectiveQQ: QQConnectConfig | null = null;
+    if (userQQ && userQQ.appId && userQQ.appSecret) {
+      effectiveQQ = {
+        appId: userQQ.appId,
+        appSecret: userQQ.appSecret,
+        enabled: userQQ.enabled,
+      };
+    }
+
+    let effectiveWeChat: WeChatConnectConfig | null = null;
+    if (userWeChat && userWeChat.botToken && userWeChat.ilinkBotId) {
+      effectiveWeChat = {
+        botToken: userWeChat.botToken,
+        ilinkBotId: userWeChat.ilinkBotId,
+        baseUrl: userWeChat.baseUrl,
+        cdnBaseUrl: userWeChat.cdnBaseUrl,
+        getUpdatesBuf: userWeChat.getUpdatesBuf,
+        enabled: userWeChat.enabled,
+      };
+    }
+
+    let effectiveDingTalk: DingTalkConnectConfig | null = null;
+    if (userDingTalk && userDingTalk.clientId && userDingTalk.clientSecret) {
+      effectiveDingTalk = {
+        clientId: userDingTalk.clientId,
+        clientSecret: userDingTalk.clientSecret,
+        enabled: userDingTalk.enabled,
+      };
+    }
+
+    let effectiveDiscord: DiscordConnectConfig | null = null;
+    if (userDiscord && userDiscord.botToken) {
+      effectiveDiscord = {
+        botToken: userDiscord.botToken,
+        enabled: userDiscord.enabled,
+        streamingMode: userDiscord.streamingMode,
+      };
+    }
+
+    return {
+      configs: {
+        feishu: effectiveFeishu,
+        telegram: effectiveTelegram,
+        qq: effectiveQQ,
+        wechat: effectiveWeChat,
+        dingtalk: effectiveDingTalk,
+        discord: effectiveDiscord,
+      },
+      sources: {
+        ...(feishuSource ? { feishu: feishuSource } : {}),
+        ...(telegramSource ? { telegram: telegramSource } : {}),
+        ...(effectiveQQ ? { qq: 'user_config' as const } : {}),
+        ...(effectiveWeChat ? { wechat: 'user_config' as const } : {}),
+        ...(effectiveDingTalk ? { dingtalk: 'user_config' as const } : {}),
+        ...(effectiveDiscord ? { discord: 'user_config' as const } : {}),
+      },
+    };
+  };
+
+  const buildImBootstrapTargets = (): ImBootstrapTarget[] => {
+    const targets: ImBootstrapTarget[] = [];
+    for (const user of listAllActiveUsers()) {
+      const { configs, sources } = resolveEffectiveUserImConfigs(user);
+      for (const channel of Object.keys(configs) as ImBootstrapChannel[]) {
+        if (!configs[channel]) continue;
+        targets.push({
+          userId: user.id,
+          channel,
+          source: sources[channel] || 'user_config',
+        });
+      }
+    }
+    return targets;
+  };
+
+  const syncImBootstrapTargets = (): void => {
+    imBootstrapManager.setTargets(buildImBootstrapTargets());
+  };
+
+  const isUserChannelConnected = (
+    userId: string,
+    channel: ImBootstrapChannel,
+  ): boolean => {
+    switch (channel) {
+      case 'feishu':
+        return imManager.isFeishuConnected(userId);
+      case 'telegram':
+        return imManager.isTelegramConnected(userId);
+      case 'qq':
+        return imManager.isQQConnected(userId);
+      case 'wechat':
+        return imManager.isWeChatConnected(userId);
+      case 'dingtalk':
+        return imManager.isDingTalkConnected(userId);
+      case 'discord':
+        return imManager.isDiscordConnected(userId);
+    }
+  };
+
+  const disconnectUserImChannel = async (
+    userId: string,
+    channel: ImBootstrapChannel,
+  ): Promise<void> => {
+    switch (channel) {
+      case 'feishu':
+        await imManager.disconnectUserFeishu(userId);
+        break;
+      case 'telegram':
+        await imManager.disconnectUserTelegram(userId);
+        break;
+      case 'qq':
+        await imManager.disconnectUserQQ(userId);
+        break;
+      case 'wechat':
+        await imManager.disconnectUserWeChat(userId);
+        break;
+      case 'dingtalk':
+        await imManager.disconnectUserDingTalk(userId);
+        break;
+      case 'discord':
+        await imManager.disconnectUserDiscord(userId);
+        break;
+    }
+  };
+
+  const connectEffectiveUserImChannel = async (
+    userId: string,
+    channel: ImBootstrapChannel,
+    ignoreMessagesBefore: number,
+  ): Promise<boolean> => {
+    const user = getUserById(userId);
+    if (!user) {
+      logger.warn({ userId, channel }, 'User not found for IM bootstrap connect');
+      return false;
+    }
+
+    const homeGroup = getUserHomeGroup(userId);
+    if (!homeGroup) {
+      logger.warn({ userId, channel }, 'No home group found for IM bootstrap connect');
+      return false;
+    }
+
+    const { configs } = resolveEffectiveUserImConfigs(user);
+    const config = configs[channel];
+    if (!config) {
+      await disconnectUserImChannel(userId, channel);
+      if (channel === 'feishu') refreshFeishuSyncState();
+      return false;
+    }
+
+    const homeFolder = homeGroup.folder;
+    const onNewChat = buildOnNewChat(userId, homeFolder);
+    const resolveGroupFolder = (chatJid: string): string | undefined =>
+      resolveEffectiveFolder(chatJid);
+    const resolveEffectiveChatJid = buildResolveEffectiveChatJid();
+    const onAgentMessage = buildOnAgentMessage();
+    const onBotAddedToGroup = buildOnNewChat(userId, homeFolder);
+    const onBotRemovedFromGroup = buildOnBotRemovedFromGroup();
+
+    switch (channel) {
+      case 'feishu': {
+        const connected = await imManager.connectUserFeishu(
+          userId,
+          config as FeishuConnectConfig,
+          onNewChat,
+          {
+            ignoreMessagesBefore,
+            onCommand: handleCommand,
+            resolveGroupFolder,
+            resolveEffectiveChatJid,
+            onAgentMessage,
+            onBotAddedToGroup,
+            onBotRemovedFromGroup,
+            shouldProcessGroupMessage,
+            isGroupOwnerMessage,
+            onCardInterrupt: handleCardInterrupt,
+          },
+        );
+        logger.info({ userId, channel, connected }, 'Effective IM channel connect result');
+        return connected;
+      }
+      case 'telegram': {
+        const connected = await imManager.connectUserTelegram(
+          userId,
+          config as TelegramConnectConfig,
+          onNewChat,
+          buildIsChatAuthorized(userId),
+          buildOnPairAttempt(userId),
+          {
+            onCommand: handleCommand,
+            ignoreMessagesBefore,
+            resolveGroupFolder,
+            resolveEffectiveChatJid,
+            onAgentMessage,
+            onBotAddedToGroup: buildTelegramBotAddedHandler(userId, homeFolder),
+            onBotRemovedFromGroup,
+          },
+        );
+        logger.info({ userId, channel, connected }, 'Effective IM channel connect result');
+        return connected;
+      }
+      case 'qq': {
+        const connected = await imManager.connectUserQQ(
+          userId,
+          config as QQConnectConfig,
+          onNewChat,
+          buildIsChatAuthorized(userId),
+          buildOnPairAttempt(userId),
+          {
+            onCommand: handleCommand,
+            resolveGroupFolder,
+            resolveEffectiveChatJid,
+            onAgentMessage,
+          },
+        );
+        logger.info({ userId, channel, connected }, 'Effective IM channel connect result');
+        return connected;
+      }
+      case 'wechat': {
+        const connected = await imManager.connectUserWeChat(
+          userId,
+          config as WeChatConnectConfig,
+          onNewChat,
+          {
+            ignoreMessagesBefore,
+            onCommand: handleCommand,
+            resolveGroupFolder,
+            resolveEffectiveChatJid,
+            onAgentMessage,
+          },
+        );
+        logger.info({ userId, channel, connected }, 'Effective IM channel connect result');
+        return connected;
+      }
+      case 'dingtalk': {
+        const connected = await imManager.connectUserDingTalk(
+          userId,
+          config as DingTalkConnectConfig,
+          onNewChat,
+          {
+            ignoreMessagesBefore,
+            onCommand: handleCommand,
+            resolveGroupFolder,
+            resolveEffectiveChatJid,
+            onAgentMessage,
+            onBotAddedToGroup,
+            onBotRemovedFromGroup,
+            shouldProcessGroupMessage,
+            isGroupOwnerMessage,
+            resolveRegisteredGroup: getRegisteredGroup,
+          },
+        );
+        logger.info({ userId, channel, connected }, 'Effective IM channel connect result');
+        return connected;
+      }
+      case 'discord': {
+        const connected = await imManager.connectUserDiscord(
+          userId,
+          config as DiscordConnectConfig,
+          onNewChat,
+          {
+            ignoreMessagesBefore,
+            onCommand: handleCommand,
+            resolveGroupFolder,
+            resolveEffectiveChatJid,
+            onAgentMessage,
+            onBotAddedToGroup,
+            onBotRemovedFromGroup,
+            shouldProcessGroupMessage,
+            isGroupOwnerMessage,
+          },
+        );
+        logger.info({ userId, channel, connected }, 'Effective IM channel connect result');
+        return connected;
+      }
+    }
+  };
+
+  imBootstrapManager.configure({
+    connect: (userId, channel) =>
+      connectEffectiveUserImChannel(
+        userId,
+        channel,
+        startupImIgnoreMessagesBefore,
+      ),
+    isConnected: isUserChannelConnected,
+    onAttemptComplete: (_userId, channel) => {
+      if (channel === 'feishu') refreshFeishuSyncState();
+    },
+  });
 
   // Graceful shutdown handlers
   let shutdownInProgress = false;
@@ -7440,6 +7836,8 @@ async function main(): Promise<void> {
       clearInterval(feishuSyncInterval);
       feishuSyncInterval = null;
     }
+
+    imBootstrapManager.stop();
 
     try {
       ipcWatcherManager?.closeAll();
@@ -7514,45 +7912,14 @@ async function main(): Promise<void> {
       return false;
     }
 
-    // Disconnect existing admin Feishu connection
-    await imManager.disconnectUserFeishu(adminUser.id);
-    if (feishuSyncInterval) {
-      clearInterval(feishuSyncInterval);
-      feishuSyncInterval = null;
+    syncImBootstrapTargets();
+    if (!imBootstrapManager.hasTarget(adminUser.id, 'feishu')) {
+      await imManager.disconnectUserFeishu(adminUser.id);
+      refreshFeishuSyncState();
+      logger.info('Feishu channel disabled via hot-reload');
+      return false;
     }
-
-    if (config.enabled !== false && config.appId && config.appSecret) {
-      const homeGroup = getUserHomeGroup(adminUser.id);
-      const homeFolder = homeGroup?.folder || MAIN_GROUP_FOLDER;
-      const onNewChat = buildOnNewChat(adminUser.id, homeFolder);
-      const connected = await imManager.connectUserFeishu(
-        adminUser.id,
-        config,
-        onNewChat,
-        {
-          ignoreMessagesBefore: Date.now(),
-          onCommand: handleCommand,
-          onBotAddedToGroup: buildOnNewChat(adminUser.id, homeFolder),
-          onBotRemovedFromGroup: buildOnBotRemovedFromGroup(),
-          shouldProcessGroupMessage,
-          isGroupOwnerMessage,
-          onCardInterrupt: handleCardInterrupt,
-        },
-      );
-      if (connected) {
-        syncGroupMetadata().catch((err) =>
-          logger.error({ err }, 'Group sync after Feishu reconnect failed'),
-        );
-        feishuSyncInterval = setInterval(() => {
-          syncGroupMetadata().catch((err) =>
-            logger.error({ err }, 'Periodic group sync failed'),
-          );
-        }, GROUP_SYNC_INTERVAL_MS);
-      }
-      return connected;
-    }
-    logger.info('Feishu channel disabled via hot-reload');
-    return false;
+    return imBootstrapManager.runNow(adminUser.id, 'feishu', 'legacy-global');
   };
 
   const reloadTelegramConnection = async (config: {
@@ -7573,35 +7940,17 @@ async function main(): Promise<void> {
       return false;
     }
 
-    await imManager.disconnectUserTelegram(adminUser.id);
-
-    if (config.enabled !== false && config.botToken) {
-      const homeGroup = getUserHomeGroup(adminUser.id);
-      const homeFolder = homeGroup?.folder || MAIN_GROUP_FOLDER;
-      const onNewChat = buildOnNewChat(adminUser.id, homeFolder);
-      const connected = await imManager.connectUserTelegram(
-        adminUser.id,
-        config,
-        onNewChat,
-        buildIsChatAuthorized(adminUser.id),
-        buildOnPairAttempt(adminUser.id),
-        {
-          onCommand: handleCommand,
-          ignoreMessagesBefore: Date.now(),
-          resolveGroupFolder: (chatJid) => resolveEffectiveFolder(chatJid),
-          resolveEffectiveChatJid: buildResolveEffectiveChatJid(),
-          onAgentMessage: buildOnAgentMessage(),
-          onBotAddedToGroup: buildTelegramBotAddedHandler(
-            adminUser.id,
-            homeFolder,
-          ),
-          onBotRemovedFromGroup: buildOnBotRemovedFromGroup(),
-        },
-      );
-      return connected;
+    syncImBootstrapTargets();
+    if (!imBootstrapManager.hasTarget(adminUser.id, 'telegram')) {
+      await imManager.disconnectUserTelegram(adminUser.id);
+      logger.info('Telegram channel disabled via hot-reload');
+      return false;
     }
-    logger.info('Telegram channel disabled via hot-reload');
-    return false;
+    return imBootstrapManager.runNow(
+      adminUser.id,
+      'telegram',
+      'legacy-global',
+    );
   };
 
   // Reload a per-user IM channel (hot-reload on user-im config save)
@@ -7609,212 +7958,21 @@ async function main(): Promise<void> {
     userId: string,
     channel: 'feishu' | 'telegram' | 'qq' | 'wechat' | 'dingtalk' | 'discord',
   ): Promise<boolean> => {
-    const homeGroup = getUserHomeGroup(userId);
-    if (!homeGroup) {
-      logger.warn(
-        { userId, channel },
-        'No home group found for user IM reload',
-      );
+    syncImBootstrapTargets();
+    if (!imBootstrapManager.hasTarget(userId, channel)) {
+      await disconnectUserImChannel(userId, channel);
+      if (channel === 'feishu') refreshFeishuSyncState();
+      logger.info({ userId, channel }, 'User IM channel disabled via hot-reload');
       return false;
     }
-    const homeFolder = homeGroup.folder;
-    const onNewChat = buildOnNewChat(userId, homeFolder);
-    const ignoreMessagesBefore = Date.now();
 
-    if (channel === 'feishu') {
-      await imManager.disconnectUserFeishu(userId);
-      const config = getUserFeishuConfig(userId);
-      if (
-        config &&
-        config.enabled !== false &&
-        config.appId &&
-        config.appSecret
-      ) {
-        const connected = await imManager.connectUserFeishu(
-          userId,
-          config,
-          onNewChat,
-          {
-            ignoreMessagesBefore,
-            onCommand: handleCommand,
-            onBotAddedToGroup: buildOnNewChat(userId, homeFolder),
-            onBotRemovedFromGroup: buildOnBotRemovedFromGroup(),
-            shouldProcessGroupMessage,
-            isGroupOwnerMessage,
-            onCardInterrupt: handleCardInterrupt,
-          },
-        );
-        logger.info(
-          { userId, connected },
-          'User Feishu connection hot-reloaded',
-        );
-        return connected;
-      }
-      logger.info({ userId }, 'User Feishu channel disabled via hot-reload');
-      return false;
-    } else if (channel === 'telegram') {
-      await imManager.disconnectUserTelegram(userId);
-      const config = getUserTelegramConfig(userId);
-      const globalTelegramConfig = getTelegramProviderConfig();
-      if (config && config.enabled !== false && config.botToken) {
-        const connected = await imManager.connectUserTelegram(
-          userId,
-          {
-            ...config,
-            proxyUrl: config.proxyUrl || globalTelegramConfig.proxyUrl,
-          },
-          onNewChat,
-          buildIsChatAuthorized(userId),
-          buildOnPairAttempt(userId),
-          {
-            onCommand: handleCommand,
-            ignoreMessagesBefore,
-            resolveGroupFolder: (chatJid: string) =>
-              resolveEffectiveFolder(chatJid),
-            resolveEffectiveChatJid: buildResolveEffectiveChatJid(),
-            onAgentMessage: buildOnAgentMessage(),
-            onBotAddedToGroup: buildTelegramBotAddedHandler(userId, homeFolder),
-            onBotRemovedFromGroup: buildOnBotRemovedFromGroup(),
-          },
-        );
-        logger.info(
-          { userId, connected },
-          'User Telegram connection hot-reloaded',
-        );
-        return connected;
-      }
-      logger.info({ userId }, 'User Telegram channel disabled via hot-reload');
-      return false;
-    } else if (channel === 'qq') {
-      await imManager.disconnectUserQQ(userId);
-      const config = getUserQQConfig(userId);
-      if (
-        config &&
-        config.enabled !== false &&
-        config.appId &&
-        config.appSecret
-      ) {
-        const connected = await imManager.connectUserQQ(
-          userId,
-          config,
-          onNewChat,
-          buildIsChatAuthorized(userId),
-          buildOnPairAttempt(userId),
-          {
-            onCommand: handleCommand,
-            resolveGroupFolder: (chatJid: string) =>
-              resolveEffectiveFolder(chatJid),
-            resolveEffectiveChatJid: buildResolveEffectiveChatJid(),
-            onAgentMessage: buildOnAgentMessage(),
-          },
-        );
-        logger.info({ userId, connected }, 'User QQ connection hot-reloaded');
-        return connected;
-      }
-      logger.info({ userId }, 'User QQ channel disabled via hot-reload');
-      return false;
-    } else if (channel === 'dingtalk') {
-      await imManager.disconnectUserDingTalk(userId);
-      const config = getUserDingTalkConfig(userId);
-      if (
-        config &&
-        config.enabled !== false &&
-        config.clientId &&
-        config.clientSecret
-      ) {
-        const connected = await imManager.connectUserDingTalk(
-          userId,
-          config,
-          onNewChat,
-          {
-            ignoreMessagesBefore,
-            onCommand: handleCommand,
-            resolveGroupFolder: (chatJid: string) =>
-              resolveEffectiveFolder(chatJid),
-            resolveEffectiveChatJid: buildResolveEffectiveChatJid(),
-            onAgentMessage: buildOnAgentMessage(),
-            onBotAddedToGroup: buildOnNewChat(userId, homeFolder),
-            onBotRemovedFromGroup: buildOnBotRemovedFromGroup(),
-            shouldProcessGroupMessage,
-            isGroupOwnerMessage,
-            resolveRegisteredGroup: getRegisteredGroup,
-          },
-        );
-        logger.info(
-          { userId, connected },
-          'User DingTalk connection hot-reloaded',
-        );
-        return connected;
-      }
-      logger.info({ userId }, 'User DingTalk channel disabled via hot-reload');
-      return false;
-    } else if (channel === 'discord') {
-      await imManager.disconnectUserDiscord(userId);
-      const config = getUserDiscordConfig(userId);
-      if (config && config.enabled !== false && config.botToken) {
-        const connected = await imManager.connectUserDiscord(
-          userId,
-          config,
-          onNewChat,
-          {
-            ignoreMessagesBefore,
-            onCommand: handleCommand,
-            resolveGroupFolder: (chatJid: string) =>
-              resolveEffectiveFolder(chatJid),
-            resolveEffectiveChatJid: buildResolveEffectiveChatJid(),
-            onAgentMessage: buildOnAgentMessage(),
-            onBotAddedToGroup: buildOnNewChat(userId, homeFolder),
-            onBotRemovedFromGroup: buildOnBotRemovedFromGroup(),
-            shouldProcessGroupMessage,
-            isGroupOwnerMessage,
-          },
-        );
-        logger.info(
-          { userId, connected },
-          'User Discord connection hot-reloaded',
-        );
-        return connected;
-      }
-      logger.info({ userId }, 'User Discord channel disabled via hot-reload');
-      return false;
-    } else {
-      // WeChat
-      await imManager.disconnectUserWeChat(userId);
-      const config = getUserWeChatConfig(userId);
-      if (
-        config &&
-        config.enabled !== false &&
-        config.botToken &&
-        config.ilinkBotId
-      ) {
-        const connected = await imManager.connectUserWeChat(
-          userId,
-          {
-            botToken: config.botToken,
-            ilinkBotId: config.ilinkBotId,
-            baseUrl: config.baseUrl,
-            cdnBaseUrl: config.cdnBaseUrl,
-            getUpdatesBuf: config.getUpdatesBuf,
-          },
-          onNewChat,
-          {
-            ignoreMessagesBefore: Date.now(),
-            onCommand: handleCommand,
-            resolveGroupFolder: (chatJid: string) =>
-              resolveEffectiveFolder(chatJid),
-            resolveEffectiveChatJid: buildResolveEffectiveChatJid(),
-            onAgentMessage: buildOnAgentMessage(),
-          },
-        );
-        logger.info(
-          { userId, connected },
-          'User WeChat connection hot-reloaded',
-        );
-        return connected;
-      }
-      logger.info({ userId }, 'User WeChat channel disabled via hot-reload');
-      return false;
-    }
+    const connected = await imBootstrapManager.runNow(
+      userId,
+      channel,
+      'hot-reload',
+    );
+    logger.info({ userId, channel, connected }, 'User IM connection hot-reloaded');
+    return connected;
   };
 
   // Start Web server early so frontend auth/API isn't blocked by Feishu readiness.
@@ -8134,186 +8292,15 @@ async function main(): Promise<void> {
   startMessageLoop();
 
   // --- IM Connection Pool: connect per-user IM channels ---
-  // Load global IM config (backward compat: used for admin if no per-user config exists)
-  const globalFeishuConfig = getFeishuProviderConfigWithSource();
-  const globalTelegramConfig = getTelegramProviderConfigWithSource();
+  const allActiveUsers = listAllActiveUsers();
 
-  // Paginate through all active users (listUsers caps at 200 per page)
-  let allActiveUsers: typeof listUsers extends (...args: any) => {
-    users: infer U;
-  }
-    ? U
-    : never = [];
-  {
-    let page = 1;
-    while (true) {
-      const result = listUsers({ status: 'active', page, pageSize: 200 });
-      allActiveUsers = allActiveUsers.concat(result.users);
-      if (allActiveUsers.length >= result.total) break;
-      page++;
-    }
-  }
-
-  // Register admin users for fallback IM routing
   for (const user of allActiveUsers) {
     if (user.role === 'admin') imManager.registerAdminUser(user.id);
   }
 
-  let anyFeishuConnected = false;
-
-  for (const user of allActiveUsers) {
-    const homeGroup = getUserHomeGroup(user.id);
-    if (!homeGroup) continue;
-
-    // Per-user IM config takes precedence; fall back to global config for admin
-    const userFeishu = getUserFeishuConfig(user.id);
-    const userTelegram = getUserTelegramConfig(user.id);
-    const userQQ = getUserQQConfig(user.id);
-    const userWeChat = getUserWeChatConfig(user.id);
-    const userDingTalk = getUserDingTalkConfig(user.id);
-    const userDiscord = getUserDiscordConfig(user.id);
-
-    // Determine effective Feishu config: per-user > global (admin only)
-    let effectiveFeishu: FeishuConnectConfig | null = null;
-    if (userFeishu && userFeishu.appId && userFeishu.appSecret) {
-      effectiveFeishu = {
-        appId: userFeishu.appId,
-        appSecret: userFeishu.appSecret,
-        enabled: userFeishu.enabled,
-      };
-    } else if (user.role === 'admin' && globalFeishuConfig.source !== 'none') {
-      const gc = globalFeishuConfig.config;
-      effectiveFeishu = {
-        appId: gc.appId,
-        appSecret: gc.appSecret,
-        enabled: gc.enabled,
-      };
-    }
-
-    // Determine effective Telegram config: per-user > global (admin only)
-    let effectiveTelegram: TelegramConnectConfig | null = null;
-    if (userTelegram && userTelegram.botToken) {
-      effectiveTelegram = {
-        botToken: userTelegram.botToken,
-        proxyUrl: userTelegram.proxyUrl || globalTelegramConfig.config.proxyUrl,
-        enabled: userTelegram.enabled,
-      };
-    } else if (
-      user.role === 'admin' &&
-      globalTelegramConfig.source !== 'none'
-    ) {
-      const gc = globalTelegramConfig.config;
-      effectiveTelegram = {
-        botToken: gc.botToken,
-        proxyUrl: gc.proxyUrl,
-        enabled: gc.enabled,
-      };
-    }
-
-    // Determine effective QQ config: per-user only (no global fallback)
-    let effectiveQQ: QQConnectConfig | null = null;
-    if (userQQ && userQQ.appId && userQQ.appSecret) {
-      effectiveQQ = {
-        appId: userQQ.appId,
-        appSecret: userQQ.appSecret,
-        enabled: userQQ.enabled,
-      };
-    }
-
-    // Determine effective WeChat config: per-user only (no global fallback)
-    let effectiveWeChat: WeChatConnectConfig | null = null;
-    if (userWeChat && userWeChat.botToken && userWeChat.ilinkBotId) {
-      effectiveWeChat = {
-        botToken: userWeChat.botToken,
-        ilinkBotId: userWeChat.ilinkBotId,
-        baseUrl: userWeChat.baseUrl,
-        cdnBaseUrl: userWeChat.cdnBaseUrl,
-        getUpdatesBuf: userWeChat.getUpdatesBuf,
-        enabled: userWeChat.enabled,
-      };
-    }
-
-    // Determine effective DingTalk config: per-user only (no global fallback)
-    let effectiveDingTalk: DingTalkConnectConfig | null = null;
-    if (userDingTalk && userDingTalk.clientId && userDingTalk.clientSecret) {
-      effectiveDingTalk = {
-        clientId: userDingTalk.clientId,
-        clientSecret: userDingTalk.clientSecret,
-        enabled: userDingTalk.enabled,
-      };
-    }
-
-    // Determine effective Discord config: per-user only (no global fallback)
-    let effectiveDiscord: DiscordConnectConfig | null = null;
-    if (userDiscord && userDiscord.botToken) {
-      effectiveDiscord = {
-        botToken: userDiscord.botToken,
-        enabled: userDiscord.enabled,
-        streamingMode: userDiscord.streamingMode,
-      };
-    }
-
-    if (
-      !effectiveFeishu &&
-      !effectiveTelegram &&
-      !effectiveQQ &&
-      !effectiveWeChat &&
-      !effectiveDingTalk &&
-      !effectiveDiscord
-    )
-      continue;
-
-    try {
-      const result = await connectUserIMChannels(
-        user.id,
-        homeGroup.folder,
-        effectiveFeishu,
-        effectiveTelegram,
-        effectiveQQ,
-        effectiveWeChat,
-        effectiveDingTalk,
-        effectiveDiscord,
-        Date.now(),
-      );
-      if (result.feishu) anyFeishuConnected = true;
-      logger.info(
-        {
-          userId: user.id,
-          feishu: result.feishu,
-          telegram: result.telegram,
-          qq: result.qq,
-          wechat: result.wechat,
-          dingtalk: result.dingtalk,
-          discord: result.discord,
-        },
-        'User IM channels connected',
-      );
-    } catch (err) {
-      logger.error(
-        { userId: user.id, err },
-        'Failed to connect user IM channels',
-      );
-    }
-  }
-
-  // Start Feishu group sync if any connection is active
-  if (anyFeishuConnected) {
-    syncGroupMetadata().catch((err) =>
-      logger.error({ err }, 'Initial group sync failed'),
-    );
-    feishuSyncInterval = setInterval(() => {
-      syncGroupMetadata().catch((err) =>
-        logger.error({ err }, 'Periodic group sync failed'),
-      );
-    }, GROUP_SYNC_INTERVAL_MS);
-  } else if (
-    globalFeishuConfig.config.enabled !== false &&
-    globalFeishuConfig.source !== 'none'
-  ) {
-    logger.warn(
-      'Feishu is not connected. Configure credentials in Settings to enable Feishu sync.',
-    );
-  }
+  syncImBootstrapTargets();
+  await imBootstrapManager.start();
+  refreshFeishuSyncState();
 
   // Run health check once on startup to clean up orphaned bindings, then periodically
   void checkImBindingsHealth();

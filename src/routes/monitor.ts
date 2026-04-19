@@ -4,6 +4,7 @@ import readline from 'readline';
 import { promisify } from 'util';
 
 import { Hono } from 'hono';
+import type { ImBootstrapSnapshot } from '../im-bootstrap.js';
 import type { Variables } from '../web-context.js';
 import { authMiddleware, systemConfigMiddleware } from '../middleware/auth.js';
 import type { AuthUser } from '../types.js';
@@ -14,10 +15,11 @@ import {
   getWebDeps,
 } from '../web-context.js';
 import { getAllRegisteredGroups, getRegisteredGroup, getRouterState, getUserById, hasContainerModeGroups } from '../db.js';
-import { CONTAINER_IMAGE } from '../config.js';
+import { CONTAINER_IMAGE, isDockerAvailable } from '../config.js';
 import { getSystemSettings, getProviders } from '../runtime-config.js';
 import { setProviderOverride } from '../container-runner.js';
 import { logger } from '../logger.js';
+import { imBootstrapManager } from '../im-bootstrap.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -213,6 +215,101 @@ monitorRoutes.get('/health', async (c) => {
   const statusCode = healthy ? 200 : 503;
 
   return c.json({ status, checks }, statusCode);
+});
+
+function summarizeReadyImBootstrap(
+  snapshot: ImBootstrapSnapshot,
+): { ready: boolean; reasons: string[] } {
+  if (snapshot.activeChannels === 0) {
+    return { ready: true, reasons: [] };
+  }
+  if (snapshot.connectedChannels === snapshot.activeChannels) {
+    return { ready: true, reasons: [] };
+  }
+
+  const reasons: string[] = [];
+  if (snapshot.pendingChannels > 0) {
+    reasons.push(
+      `IM bootstrap still pending (${snapshot.pendingChannels}/${snapshot.activeChannels})`,
+    );
+  }
+  if (snapshot.retryingChannels > 0) {
+    reasons.push(
+      `IM bootstrap retrying (${snapshot.retryingChannels}/${snapshot.activeChannels})`,
+    );
+  }
+  if (snapshot.connectedChannels < snapshot.activeChannels) {
+    reasons.push(
+      `IM channels connected ${snapshot.connectedChannels}/${snapshot.activeChannels}`,
+    );
+  }
+  return { ready: false, reasons };
+}
+
+// GET /api/ready - 就绪检查（无认证）
+monitorRoutes.get('/ready', async (c) => {
+  const checks = {
+    database: false,
+    queue: false,
+    webServer: true,
+    uptime: Math.floor(process.uptime()),
+  };
+  const reasons: string[] = [];
+  let ready = true;
+  let degraded = false;
+
+  try {
+    getRouterState('last_timestamp');
+    checks.database = true;
+  } catch (err) {
+    ready = false;
+    reasons.push('database unavailable');
+    logger.warn({ err }, 'Readiness check failed: database unavailable');
+  }
+
+  const deps = getWebDeps();
+  if (deps?.queue) {
+    checks.queue = true;
+  } else {
+    ready = false;
+    reasons.push('queue unavailable');
+  }
+
+  const imBootstrap = imBootstrapManager.getSnapshot();
+  const imReady = summarizeReadyImBootstrap(imBootstrap);
+  if (!imReady.ready) {
+    ready = false;
+    reasons.push(...imReady.reasons);
+  }
+
+  const containerModeConfigured = hasContainerModeGroups();
+  const dockerAvailable = containerModeConfigured
+    ? await isDockerAvailable()
+    : null;
+  if (containerModeConfigured && !dockerAvailable) {
+    degraded = true;
+    reasons.push(
+      'Docker unavailable; container-mode workspaces are degraded until Docker starts',
+    );
+  }
+
+  const status = ready ? (degraded ? 'degraded' : 'ready') : 'not_ready';
+  const statusCode = ready ? 200 : 503;
+
+  return c.json(
+    {
+      status,
+      checks,
+      degraded,
+      reasons,
+      docker: {
+        required: containerModeConfigured,
+        available: dockerAvailable,
+      },
+      imBootstrap,
+    },
+    statusCode,
+  );
 });
 
 async function checkDockerImageExists(): Promise<boolean> {
